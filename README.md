@@ -141,8 +141,11 @@ Session lifecycle notices (status changes, deletions) are logged to the
   board message id persist across restarts (`data/public-board.json`).
   Refreshed every 20 seconds together with the other boards.
 
-Both boards edit their existing messages in place, including after a restart.
-If a board message was deleted, the bot posts a new one and saves its new id.
+The shift board and training board edit their existing messages in place,
+including after a restart. Their message ids persist in
+`data/shift-board.json` and `data/public-board.json`. The timetable board does
+the same with `data/timetable-board.json`. If a board message was deleted, the
+bot posts a new one and saves its new id.
 
 ## Scheduled tasks
 
