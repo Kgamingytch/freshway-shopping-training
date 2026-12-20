@@ -35,8 +35,6 @@ const { sendDiscordDm } = require("./dms");
 const config = require("../config");
 const E = require("./emojis");
 const subStore = require("./sub-store");
-const { getRobloxAvatarForProfile } = require("./roblox-avatars");
-const { isTraining } = require("./session-types");
 
 // ---------- Subscription accessors (Supabase-backed, file fallback) ----------
 
@@ -70,8 +68,86 @@ const PB_UNSUB_ALL_ID = "pb_unsub_all";
 // resolvable Roblox avatar.
 const SHIFT_IMAGE_URL = process.env.FRESHWAY_SHIFT_IMAGE_URL?.trim() || null;
 
-// Host Roblox avatars are resolved through ./roblox-avatars (shared with
-// the trainings and timetable boards).
+// ---------- Host Roblox avatar headshots (cached) ----------
+
+// host_user_id (profiles.id) -> headshot imageUrl (or null if unresolvable).
+const avatarCache = new Map();
+const AVATAR_TTL_MS = 30 * 60 * 1000; // 30 minutes
+const robloxIdCache = new Map(); // roblox username -> roblox user id
+
+function cacheGet(map, key) {
+  const hit = map.get(key);
+  if (hit && Date.now() - hit.t < AVATAR_TTL_MS) return hit.v;
+  if (hit) map.delete(key);
+  return undefined;
+}
+
+function cacheSet(map, key, value) {
+  map.set(key, { v: value, t: Date.now() });
+}
+
+const ROBLOX_FETCH = {
+  headers: { "User-Agent": "FreshWayShoppingBot/1.0" },
+  signal: AbortSignal.timeout(8000),
+};
+
+/** Resolve a Roblox username to a Roblox user id (cached). */
+async function robloxUserIdForUsername(username) {
+  const cached = cacheGet(robloxIdCache, username);
+  if (cached !== undefined) return cached;
+  let id = null;
+  try {
+    const res = await fetch("https://users.roblox.com/v1/usernames/users", {
+      method: "POST",
+      headers: { ...ROBLOX_FETCH.headers, "Content-Type": "application/json" },
+      body: JSON.stringify({ usernames: [username], excludeBannedUsers: false }),
+      signal: ROBLOX_FETCH.signal,
+    });
+    if (res.ok) {
+      const json = await res.json();
+      id = json?.data?.[0]?.id ?? null;
+    }
+  } catch (e) {
+    console.warn("[PublicBoard] Roblox username lookup failed:", e?.message ?? e);
+  }
+  cacheSet(robloxIdCache, username, id);
+  return id;
+}
+
+/** Get the Roblox headshot URL for a host (profile id), cached. */
+async function hostAvatarUrl(sb, hostUserId) {
+  if (!hostUserId) return null;
+  const cached = cacheGet(avatarCache, hostUserId);
+  if (cached !== undefined) return cached;
+
+  let url = null;
+  try {
+    // roblox_accounts.user_id -> roblox_username
+    const { data } = await sb
+      .from("roblox_accounts")
+      .select("roblox_username")
+      .eq("user_id", hostUserId)
+      .maybeSingle();
+    const username = data?.roblox_username;
+    if (username) {
+      const robloxId = await robloxUserIdForUsername(username);
+      if (robloxId) {
+        const res = await fetch(
+          `https://thumbnails.roblox.com/v1/users/avatar-headshot?userIds=${robloxId}&size=150x150&format=Png&isCircular=false`,
+          ROBLOX_FETCH,
+        );
+        if (res.ok) {
+          const json = await res.json();
+          url = json?.data?.[0]?.imageUrl ?? null;
+        }
+      }
+    }
+  } catch (e) {
+    console.warn("[PublicBoard] Host avatar lookup failed:", e?.message ?? e);
+  }
+  cacheSet(avatarCache, hostUserId, url);
+  return url;
+}
 
 // ---------- Persistent state (subscriptions + message ids) ----------
 
@@ -131,8 +207,6 @@ function saveState(state) {
 
 /** Fetch upcoming public sessions (pending + scheduled + ongoing). */
 async function fetchPublicSessions(limit = 5) {
-  // Fetch a wider window before filtering so the training board still gets a
-  // full list when shifts are mixed into the same table.
   const sb = getSupabase();
   if (!sb) {
     console.warn("[PublicBoard] Supabase not configured - cannot fetch sessions");
@@ -146,8 +220,8 @@ async function fetchPublicSessions(limit = 5) {
     )
     .in("status", ["pending", "scheduled", "ongoing"])
     .order("scheduled_at", { ascending: true, nullsFirst: false })
-    .limit(Math.max(limit * 4, 50));
-  const sessions = (data ?? []).filter(isTraining).slice(0, limit);
+    .limit(limit);
+  const sessions = data ?? [];
 
   // Resolve host / co-host / helper identities. Prefer a Discord mention
   // (profiles.discord_id), fall back to Roblox username, then Discord name.
@@ -173,9 +247,7 @@ async function fetchPublicSessions(limit = 5) {
   const avatarMap = new Map();
   await Promise.all(
     sessions.map(async (s) => {
-      if (s.host_user_id) {
-        avatarMap.set(s.host_user_id, await getRobloxAvatarForProfile(sb, s.host_user_id));
-      }
+      if (s.host_user_id) avatarMap.set(s.host_user_id, await hostAvatarUrl(sb, s.host_user_id));
     }),
   );
 
@@ -313,27 +385,12 @@ function buildV2Components(sessions, client) {
 // Last posted session signature (module level). Guards against pointless
 // edits from the 20s scheduler; resets on restart (one extra edit, fine).
 let lastSignature = null;
-let publicBoardQueue = Promise.resolve();
 
 /**
- * Serialise board updates so two triggers never post a new board at the
- * same time (for example a restart refresh plus a session notification).
+ * Update the public board message in place. The old multi-message embed
+ * layout is cleaned up automatically.
  */
-function updatePublicBoard(client) {
-  const run = publicBoardQueue.then(
-    () => runPublicBoardUpdate(client),
-    () => runPublicBoardUpdate(client),
-  );
-  publicBoardQueue = run.catch(() => {});
-  return run;
-}
-
-/**
- * Update the public training board message in place. The old multi-message
- * embed layout is cleaned up automatically. Saves the message id and adopts
- * an existing board message after a restart or a deleted message.
- */
-async function runPublicBoardUpdate(client) {
+async function updatePublicBoard(client) {
   const channelId = config.channels.publicBoard();
   if (!channelId) {
     return { ok: false, count: 0, changed: false, error: "public board channel not configured" };
@@ -352,30 +409,26 @@ async function runPublicBoardUpdate(client) {
   }
 
   const state = loadState();
+  const stateBefore = JSON.stringify(state);
   const signature = JSON.stringify(sessions);
 
   const isV2 = (m) => m.author?.id === client.user.id && m.flags?.has?.(MessageFlags.IsComponentsV2);
   const isBot = (m) => m.author?.id === client.user.id;
-  const fetched = [
-    ...(await channel.messages.fetch({ limit: 100 }).catch(() => new Map())).values(),
-  ];
 
-  // Resolve the board message: saved id -> adopt existing V2 message -> none.
+  // Resolve the V2 board message: state id -> adopt any V2 message -> none.
   let board = null;
   if (state.messages.v2) {
-    const saved = await channel.messages.fetch(state.messages.v2).catch(() => null);
-    if (saved && isV2(saved)) board = saved;
+    board = (await channel.messages.fetch(state.messages.v2).catch(() => null)) ?? null;
   }
-  if (!board) board = fetched.find(isV2) ?? null;
-
-  // Remove duplicate board messages (for example from an old restart).
-  for (const m of fetched) {
-    if (m.id !== board?.id && isV2(m)) await m.delete().catch(() => {});
+  if (!board) {
+    board =
+      [...(await channel.messages.fetch({ limit: 30 }).catch(() => new Map())).values()].find(
+        isV2,
+      ) ?? null;
   }
 
   const payload = {
     flags: MessageFlags.IsComponentsV2,
-    allowedMentions: { parse: [] },
     components: buildV2Components(sessions, client),
   };
 
@@ -397,15 +450,10 @@ async function runPublicBoardUpdate(client) {
     });
     lastSignature = signature;
   }
-
-  if (board && state.messages.v2 !== board.id) {
-    const fresh = loadState();
-    fresh.messages.v2 = board.id;
-    saveState(fresh);
-  }
+  if (board) state.messages.v2 = board.id;
 
   // Clean up old-layout bot messages (embed header/session messages).
-  for (const m of fetched) {
+  for (const m of [...(await channel.messages.fetch({ limit: 30 }).catch(() => new Map())).values()]) {
     const oldStyle =
       isBot(m) &&
       m.id !== board?.id &&
@@ -416,8 +464,9 @@ async function runPublicBoardUpdate(client) {
     if (oldStyle) await m.delete().catch(() => {});
   }
 
+  if (JSON.stringify(state) !== stateBefore) saveState(state);
   console.log(
-    `[PublicBoard] Updated in ${channelId} (${sessions.length} training${sessions.length === 1 ? "" : "s"})`,
+    `[PublicBoard] Updated in ${channelId} (${sessions.length} session${sessions.length === 1 ? "" : "s"})`,
   );
   return { ok: true, count: sessions.length, changed: true };
 }

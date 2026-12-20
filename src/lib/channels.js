@@ -15,29 +15,11 @@ function channelIdFor(key) {
 }
 
 /**
- * Normalise a ping value into a Discord mention. Accepts a raw mention
- * (<@id>, <@&roleId>, @everyone, @here), a bare user id, or "user:<id>" /
- * "role:<id>". Returns "" when there is nothing to mention.
- */
-function normaliseMention(mention, mentionRoleId) {
-  const raw = mention ?? (mentionRoleId ? `role:${mentionRoleId}` : "");
-  const value = String(raw ?? "").trim();
-  if (!value) return "";
-  if (/^<@[!&]?\d+>$/.test(value) || value === "@everyone" || value === "@here") return value;
-  if (/^\d+$/.test(value)) return `<@${value}>`;
-  const user = /^user:(\d+)$/.exec(value);
-  if (user) return `<@${user[1]}>`;
-  const role = /^role:(\d+)$/.exec(value);
-  if (role) return `<@&${role[1]}>`;
-  return value;
-}
-
-/**
  * Send an embed to a channel by raw ID or config key.
  * Returns true on success, false on any failure (missing config, missing
  * channel, Discord error) - callers treat this as best-effort.
  */
-async function sendChannelEmbed(client, { channelId, channelKey, title, description, color, mention, mentionRoleId, ping, components }) {
+async function sendChannelEmbed(client, { channelId, channelKey, title, description, color, mentionRoleId, components }) {
   const id = channelId || (channelKey ? channelIdFor(channelKey) : null);
   if (!id) {
     console.warn(`[Channel] No channel ID configured for "${channelKey || "unknown"}"`);
@@ -50,12 +32,11 @@ async function sendChannelEmbed(client, { channelId, channelKey, title, descript
     return false;
   }
 
-  const content = normaliseMention(mention ?? ping, mentionRoleId);
+  const content = mentionRoleId ? `<@&${mentionRoleId}>` : " ";
   try {
     await channel.send({
-      ...(content ? { content } : {}),
+      content,
       embeds: [buildEmbed({ title, description, color })],
-      ...(content ? { allowedMentions: { parse: ["users", "roles", "everyone"] } } : {}),
       ...(components ? { components } : {}),
     });
     console.log(`[Channel] Embed sent to ${id}: ${title}`);
@@ -76,14 +57,13 @@ async function sendAnnouncementEmbed(client, title, description) {
   return sendChannelEmbed(client, { channelKey: "announcements", title, description });
 }
 
-/** Send an embed to the trainings channel, optionally mentioning a ping/role. */
-async function sendTrainingChannelEmbed(client, title, description, { mention, mentionRoleId } = {}) {
-  return sendChannelEmbed(client, { channelKey: "trainings", title, description, mention, mentionRoleId });
+/** Send an embed to the trainings channel, optionally mentioning a role. */
+async function sendTrainingChannelEmbed(client, title, description, { mentionRoleId } = {}) {
+  return sendChannelEmbed(client, { channelKey: "trainings", title, description, mentionRoleId });
 }
 
 module.exports = {
   channelIdFor,
-  normaliseMention,
   sendChannelEmbed,
   sendLogEmbed,
   sendAnnouncementEmbed,

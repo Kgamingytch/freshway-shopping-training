@@ -49,7 +49,7 @@ npm run dev
 | `FRESHWAY_CHANNEL_VERIFICATION_REVIEWS` | ❌ | Verification review channel (defaults to `1525794994932154449`) |
 | `FRESHWAY_CHANNEL_VOTING` | ❌ | Staff-case voting channel (defaults to `1525791566919110736`) |
 | `FRESHWAY_CHANNEL_MESSAGE_LOGS` | ❌ | Edited/deleted message log channel (defaults to `1525794474846982275`) |
-| `FRESHWAY_CHANNEL_PUBLIC_BOARD` | ❌ | Training Board channel (trainings only) with Subscribe buttons for DM updates (defaults to `1520453406781734942`) |
+| `FRESHWAY_CHANNEL_PUBLIC_BOARD` | ❌ | Public Training Board channel with a Subscribe button for DM updates (defaults to `1520453406781734942`) |
 | `FRESHWAY_ROLE_TRAINER` | ✅ | Certified Trainer role ID |
 | `FRESHWAY_ROLE_STAFF` | ❌ | Staff role ID (command access) |
 | `FRESHWAY_ROLE_MANAGEMENT` | ❌ | Management role ID (command access) |
@@ -57,34 +57,9 @@ npm run dev
 | `FRESHWAY_ROLE_TM` | ❌ | Training Manager role ID (falls back to Management) |
 | `FRESHWAY_ROLE_TRAINING_LEADERSHIP` | ❌ | Training Leadership role ID (falls back to Management) |
 | `FRESHWAY_VOTE_THRESHOLD` | ❌ | Staff-case auto-resolve threshold (default `5`) |
-| `FRESHWAY_PING` | ❌ | Ping used for shift/announcement mentions: `<@userId>`, `<@&roleId>`, `@everyone`, `@here`, `user:<id>` or `role:<id>`. Default is `<@1189124850913116212>` (Kgamingytch) for testing |
-| `FRESHWAY_PORTAL_URL` | ❌ | FreshWay site base URL for the **View on Portal** link (default `https://freshwayroblox.com`, links to `/sessions`) |
-| `TRELLO_API_KEY` | ❌ | Trello API key for the FreshWay Shopping board. Optional - if unset, read from the Supabase `bot_settings` row `trello` (`api_key`) |
-| `TRELLO_TOKEN` | ❌ | Trello API token. Optional - if unset, read from the Supabase `bot_settings` row `trello` (`token`) |
-| `TRELLO_LIST_ID` | ❌ | Optional list id; default `6a6b1821a44ae5ae814ea9df` ("Shifts & Trainings") or the `list_id` field in `bot_settings` |
-| `TRELLO_BOARD_ID` | ❌ | Optional board id; default `6a6b17f2100a6415446f3ad4` ("FreshWay Shopping") or the `board_id` field in `bot_settings` |
-
-## Trello setup (Supabase `bot_settings`)
-
-Trello credentials are read at runtime: environment variables first, then the
-Supabase table `bot_settings`, row `key = 'trello'`:
-
-| Field | Value |
-|---|---|
-| `key` | `trello` |
-| `api_key` | Trello API key |
-| `token` | Trello API token |
-| `list_id` | `6a6b1821a44ae5ae814ea9df` ("Shifts & Trainings") |
-| `board_id` | `6a6b17f2100a6415446f3ad4` ("FreshWay Shopping") |
-
-Run [`sql/bot_settings.sql`](sql/bot_settings.sql) once in the Supabase SQL
-editor. It creates the table, turns on RLS (service role only) and makes the
-`trello` row with the list and board ids. Then open **Table Editor →
-bot_settings → trello** in the Supabase dashboard and fill `api_key` and
-`token`. Do not commit real keys. The bot re-reads the row every minute, so a
-change needs no restart. Both trainer-panel bookings and shift bookings create
-cards in this same "Shifts & Trainings" list; time/type changes update the
-card and cancelling the session deletes it.
+| `TRELLO_API_KEY` | ❌ | Trello API key - sessions booked via `/training-booking` are created as cards on the FreshWay Trello board (best effort) |
+| `TRELLO_TOKEN` | ❌ | Trello API token (same as the website's) |
+| `TRELLO_BOARD_ID` | ❌ | Optional Trello board id (the sessions list id is fixed) |
 
 ## HTTP API
 
@@ -121,31 +96,20 @@ message when the content actually changed, so nothing is spammed.
   renders all buttons below every embed in a message, so each session gets
   its own message. Creating/deleting a session, or someone joining/leaving,
   updates the board immediately (including the Co-Hosts / Helpers lines).
-- **Timetable board** - full schedule with a **Refresh** button and a
-  **View on Portal** link to `FRESHWAY_PORTAL_URL` (`/sessions`, defaults to
-  https://freshwayroblox.com).
-
-Host Roblox avatars show as thumbnails on the trainings, timetable and public
-board session cards. The trainings-channel board is the **shift board** and
-shows shifts only; trainings do not appear there. New shifts ping
-`FRESHWAY_PING` when first posted to the shift board. Trainings never ping.
+- **Timetable board** - full schedule with a **Refresh** button (and a
+  **View on Portal** link when `FRESHWAY_PORTAL_URL` is set).
 
 Session lifecycle notices (status changes, deletions) are logged to the
 **logs** channel, not the trainings channel.
 
-- **Training Board** (public board) - the training board in its own channel
-  (default `1520453406781734942`). Shows **trainings only**, with the
-  "Training Board" header and per-session Subscribe buttons. Subscribers get
-  a DM whenever a training is added, changes status (pending / scheduled /
-  ongoing / completed / cancelled), or is removed. Subscriptions and the
-  board message id persist across restarts (`data/public-board.json`).
+- **Public Training Board** - a read-only board in its own channel that
+  everyone can see: the "Training Board" header embed (with the training
+  emoji) and the **Subscribe to training's** button under it, then one
+  embed per session (host, time, status, game, Co-Hosts, Helpers, no
+  buttons). Subscribers get a DM whenever a session is added, changes
+  status (pending / scheduled / ongoing / completed / cancelled), or is
+  removed. Subscriptions persist across restarts (`data/public-board.json`).
   Refreshed every 20 seconds together with the other boards.
-
-The shift board and training board edit their existing messages in place,
-including after a restart. Their message ids persist in
-`data/shift-board.json` and `data/public-board.json`. The timetable board does
-the same with `data/timetable-board.json`. If a board message was deleted, the
-bot posts a new one and saves its new id.
 
 ## Scheduled tasks
 
@@ -157,11 +121,11 @@ bot posts a new one and saves its new id.
 ## Slash commands
 
 - `/ping` - latency check
-- `/announce <title> <description> [channel]` - post a FreshWay embed (Trainer/Staff/Management). Posts to the trainings channel ping `FRESHWAY_PING`
+- `/announce <title> <description> [channel]` - post a FreshWay embed (Trainer/Staff/Management)
 - `/punish <user> <type> <reason>` - issue a punishment (Trainer/Staff/Management)
-- `/timetable` - post (or refresh) the training schedule board in the timetable channel (with a **View on Portal** link to `FRESHWAY_PORTAL_URL`). With no sessions it just says no sessions are scheduled.
+- `/timetable` - post the training schedule to the timetable channel as an embed with a **Refresh** button (and a **View on Portal** link when `FRESHWAY_PORTAL_URL` is set). With no sessions it just says no sessions are scheduled.
 - `/verify-setup` - post the Training Division verification welcome embed to the verification channel (Trainer/Staff/Management)
-- `/book` - book a training session or shift. Opens a **booking-type select menu** (labels from `config.booking.types` in `src/config.js`: Training, Security, Store Colleague, Shift, Promotion Shift) and a **Cancel** button; picking a type opens the booking **modal** (title, when, game link, description, max participants). The session is created straight into Supabase (same system as the portal, host = you), synced to the **Trello board** as a card, and appears on the trainings board with a **Manage** button (Trainer/Staff/Management)
+- `/training-booking` - book a training session or shift. Opens a **session-type select menu** (Training, Store Shift, Promotional Shift, Community Event) and a **Cancel** button; picking a type opens the booking **modal** (title, when, game link, description, max participants). The session is created straight into Supabase (same system as the portal, host = you), synced to the **Trello board** as a card (when `TRELLO_API_KEY`/`TRELLO_TOKEN` are set), and appears on the trainings board with a **Manage** button (Trainer/Staff/Management)
 - `/voting` - open a staff case for a Training Leadership vote (TM only)
 - `/punishment-issue` - coming soon (formats still being worked on)
 - `/trial-referral` - unavailable at the moment
@@ -214,7 +178,7 @@ src/
 │   ├── punish.js
 │   ├── timetable.js
 │   ├── verify.js
-│   ├── book.js
+│   ├── training-booking.js
 │   ├── voting.js
 │   ├── punishment-issue.js
 │   └── trial-referral.js
@@ -231,7 +195,7 @@ src/
     ├── dms.js            # DM sending
     ├── roles.js          # Role add/remove
     ├── notifications.js  # All notification templates (session, cert, punishment, reports, reminders)
-    ├── presence.js       # Bot activity with live metrics from Supabase
+    ├── presence.js       # Bot activity with live metrics
     ├── avatar.js         # Discord user profile/avatar lookups
     ├── verification.js   # Training Division verification flow
     ├── voting.js         # Staff-case voting system

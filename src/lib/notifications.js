@@ -59,7 +59,7 @@ async function notifySessionCreated(client, sessionId) {
     if (sb) {
       const { data } = await sb
         .from("training_sessions")
-        .select("title, scheduled_at, status, session_type, host_user_id")
+        .select("title, scheduled_at, status")
         .eq("id", sessionId)
         .maybeSingle();
       created = data;
@@ -72,42 +72,6 @@ async function notifySessionCreated(client, sessionId) {
     ]);
 
     if (created) {
-      // Log the new session to the logs channel.
-      let hostName = "Unassigned";
-      if (created.host_user_id) {
-        try {
-          const { data: roblox } = await sb
-            .from("roblox_accounts")
-            .select("roblox_username")
-            .eq("user_id", created.host_user_id)
-            .maybeSingle();
-          const { data: profile } = await sb
-            .from("profiles")
-            .select("discord_username, discord_id")
-            .eq("id", created.host_user_id)
-            .maybeSingle();
-          hostName =
-            roblox?.roblox_username ??
-            (profile?.discord_id ? `<@${profile.discord_id}>` : profile?.discord_username) ??
-            "Unknown";
-        } catch {
-          /* best effort */
-        }
-      }
-      await sendLogEmbed(
-        client,
-        "Session Created",
-        [
-          `> **Session:** ${created.title}`,
-          created.session_type ? `> **Type:** ${created.session_type}` : "",
-          `> **Host:** ${hostName}`,
-          `> **Scheduled:** ${unixTimestamp(created.scheduled_at)}`,
-          `> **Status:** ${capitalise(created.status ?? "scheduled")}`,
-        ]
-          .filter(Boolean)
-          .join("\n"),
-      );
-
       await publicBoard.notifySubscribers(client, {
         title: `New Training Session: ${created.title}`,
         sessionId,

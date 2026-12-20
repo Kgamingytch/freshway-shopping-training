@@ -60,36 +60,6 @@ module.exports = {
       () => process.env.FRESHWAY_ROLE_TRAINING_LEADERSHIP?.trim() || process.env.FRESHWAY_ROLE_MANAGEMENT?.trim() || null,
   },
 
-  // Ping used when the bot mentions staff about shifts/announcements.
-  // FRESHWAY_PING accepts a raw mention (<@userId>, <@&roleId>, @everyone,
-  // @here) or "user:<id>" / "role:<id>". Default is Kgamingytch's mention
-  // for testing; switch it to a role or @everyone later without a code change.
-  ping: {
-    raw: () => process.env.FRESHWAY_PING?.trim() || "<@1189124850913116212>",
-    mention: () => {
-      const v = process.env.FRESHWAY_PING?.trim() || "<@1189124850913116212>";
-      if (/^<@[!&]?\d+>$/.test(v) || v === "@everyone" || v === "@here") return v;
-      if (/^\d+$/.test(v)) return `<@${v}>`;
-      const user = /^user:(\d+)$/.exec(v);
-      if (user) return `<@${user[1]}>`;
-      const role = /^role:(\d+)$/.exec(v);
-      if (role) return `<@&${role[1]}>`;
-      return v;
-    },
-  },
-
-  // FreshWay site / portal base URL used for "View on Portal" links.
-  site: {
-    url: () =>
-      (process.env.FRESHWAY_PORTAL_URL?.trim() || "https://freshwayroblox.com").replace(/\/+$/, ""),
-  },
-
-  // Booking types shown in the /book select menu. Rename the labels here
-  // only - the select menu, modal and saved session_type all use this list.
-  booking: {
-    types: ["Training", "Security", "Store Colleague", "Shift", "Promotion Shift"],
-  },
-
   // Staff-case voting (the /voting command)
   voting: {
     // Number of votes on one side that auto-resolves the case.
