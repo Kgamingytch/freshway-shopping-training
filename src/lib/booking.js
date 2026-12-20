@@ -1,9 +1,10 @@
 // [document]
-// Training booking flow (the /training-booking command).
+// Booking flow (the /book command).
 //
-// The command opens an ephemeral message with a session-type select menu
-// and a Cancel button. Choosing a type opens the booking modal (title, when,
-// game link, description, max participants). On submit the session is
+// The command opens an ephemeral message with a booking-type select menu
+// and a Cancel button. The type labels live in one list (config.booking.types)
+// so they are easy to rename. Choosing a type opens the booking modal (title,
+// when, game link, description, max participants). On submit the session is
 // created in Supabase, synced to Trello, and the live boards are refreshed -
 // the same system the portal uses.
 
@@ -20,8 +21,10 @@ const {
 const { getSupabase } = require("./supabase");
 const { notifySessionCreated } = require("./notifications");
 const { createSessionCard } = require("./trello");
+const config = require("../config");
 
-const SESSION_TYPES = ["Training", "Store Shift", "Promotional Shift", "Community Event"];
+// The one list of booking type labels. Edit config.booking.types to rename.
+const SESSION_TYPES = config.booking.types;
 
 const BOOKING_SELECT_ID = "booking_type_select";
 const BOOKING_CANCEL_ID = "booking_cancel";
@@ -31,7 +34,7 @@ const BOOKING_MODAL_ID = "booking_modal"; // actual id is `booking_modal:<type>`
 function buildBookingRows() {
   const select = new StringSelectMenuBuilder()
     .setCustomId(BOOKING_SELECT_ID)
-    .setPlaceholder("Choose a session type")
+    .setPlaceholder("Choose a booking type")
     .addOptions(SESSION_TYPES.map((t) => ({ label: t, value: t })));
   const cancel = new ButtonBuilder()
     .setCustomId(BOOKING_CANCEL_ID)
@@ -90,7 +93,7 @@ function buildBookingModal(sessionType) {
 /** Recover the session type from the modal custom id. */
 function typeFromModalCustomId(customId) {
   const t = customId.slice(BOOKING_MODAL_ID.length + 1);
-  return SESSION_TYPES.includes(t) ? t : "Training";
+  return SESSION_TYPES.includes(t) ? t : SESSION_TYPES[0];
 }
 
 /** Select handler: validate the type and open the booking modal. */
@@ -98,7 +101,7 @@ async function handleBookingSelect(interaction) {
   const sessionType = interaction.values?.[0];
   if (!sessionType || !SESSION_TYPES.includes(sessionType)) {
     return interaction.reply({
-      content: "Invalid session type selected.",
+      content: "Invalid booking type selected.",
       flags: MessageFlags.Ephemeral,
     });
   }

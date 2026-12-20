@@ -84,6 +84,12 @@ module.exports = {
       (process.env.FRESHWAY_PORTAL_URL?.trim() || "https://freshwayroblox.com").replace(/\/+$/, ""),
   },
 
+  // Booking types shown in the /book select menu. Rename the labels here
+  // only - the select menu, modal and saved session_type all use this list.
+  booking: {
+    types: ["Training", "Security", "Store Colleague", "Shift", "Promotion Shift"],
+  },
+
   // Staff-case voting (the /voting command)
   voting: {
     // Number of votes on one side that auto-resolves the case.

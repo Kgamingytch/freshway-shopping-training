@@ -5,7 +5,7 @@ const { canManage } = require("../lib/guards");
 
 module.exports = {
   data: new SlashCommandBuilder()
-    .setName("training-booking")
+    .setName("book")
     .setDescription("Book a training session or shift (same system as the portal)"),
 
   async execute(interaction) {
@@ -16,11 +16,11 @@ module.exports = {
       });
     }
 
-    // Ephemeral prompt with the session-type select menu + Cancel button.
+    // Ephemeral prompt with the booking-type select menu + Cancel button.
     // Picking a type opens the booking modal; on submit the session is
     // created and the trainings board updates.
     await interaction.reply({
-      content: "Select a **session type** to continue:",
+      content: "Select a **booking type** to continue:",
       components: buildBookingRows(),
       flags: MessageFlags.Ephemeral,
     });
