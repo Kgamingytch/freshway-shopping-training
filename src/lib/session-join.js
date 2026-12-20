@@ -21,6 +21,7 @@ const {
 } = require("discord.js");
 const { getSupabase } = require("./supabase");
 const { sendDiscordDm } = require("./dms");
+const { sendLogEmbed } = require("./channels");
 const { buildEmbed } = require("./embeds");
 
 const E = require("./emojis");
@@ -203,10 +204,14 @@ async function registerSignup({ client, discordId, sessionId, role }) {
   }
 
   try {
-    await sb.from("training_session_signups").upsert(
+    const { error: signupErr } = await sb.from("training_session_signups").upsert(
       { session_id: sessionId, user_id: profile.id, role },
       { onConflict: "session_id,user_id" },
     );
+    if (signupErr) {
+      console.error("[SessionJoin] Failed to upsert signup:", signupErr.message);
+      return { ok: false, error: "Could not save your signup. Please try again." };
+    }
   } catch (e) {
     console.error("[SessionJoin] Failed to upsert signup:", e?.message ?? e);
     return { ok: false, error: "Could not save your signup. Please try again." };
@@ -230,8 +235,17 @@ async function registerSignup({ client, discordId, sessionId, role }) {
     return { ok: false, error: "Could not update the session. Please try again." };
   }
 
-  // Notify the host via DM (best effort).
+  // Notify the host via DM (best effort) and log the signup.
   const joinerName = robloxUsername ?? profile.discord_username ?? "Unknown";
+  await sendLogEmbed(
+    client,
+    "Session Signup",
+    [
+      `> **Session:** ${session.title}`,
+      `> **Member:** <@${discordId}> (${joinerName})`,
+      `> **Role:** ${roleLabel(role)}`,
+    ].join("\n"),
+  );
   if (session.host_user_id) {
     try {
       const { data: hostProfile } = await sb
@@ -272,11 +286,15 @@ async function removeSignup({ client, discordId, sessionId }) {
     const session = await findSession(sb, sessionId);
     if (!session) return false;
 
-    await sb
+    const { error: delErr } = await sb
       .from("training_session_signups")
       .delete()
       .eq("session_id", sessionId)
       .eq("user_id", profile.id);
+    if (delErr) {
+      console.error("[SessionJoin] Failed to delete signup:", delErr.message);
+      return false;
+    }
 
     const coHostIds = Array.isArray(session.co_host_user_ids)
       ? session.co_host_user_ids.filter((id) => id !== profile.id)
@@ -285,7 +303,7 @@ async function removeSignup({ client, discordId, sessionId }) {
       ? session.helper_user_ids.filter((id) => id !== profile.id)
       : [];
 
-    await sb
+    const { error: leaveErr } = await sb
       .from("training_sessions")
       .update({
         co_host_user_ids: coHostIds,
@@ -293,6 +311,19 @@ async function removeSignup({ client, discordId, sessionId }) {
         updated_at: new Date().toISOString(),
       })
       .eq("id", sessionId);
+    if (leaveErr) {
+      console.error("[SessionJoin] Failed to update session on leave:", leaveErr.message);
+      return false;
+    }
+
+    await sendLogEmbed(
+      client,
+      "Session Leave",
+      [
+        `> **Session:** ${session.title}`,
+        `> **Member:** <@${discordId}> (${profile.discord_username ?? "Unknown"})`,
+      ].join("\n"),
+    );
 
     if (session.host_user_id) {
       const { data: hostProfile } = await sb
@@ -498,6 +529,15 @@ async function handleSessionJoin(interaction) {
   await interaction.editReply({
     content: `You joined as **${roleLabel(parsed.role)}** for this session${name ? ` - ${name}${staffSuffix}` : ""}.`,
   });
+
+  // Refresh the trainings board so the session embed's Co-Hosts / Helpers
+  // lines update. Lazy require avoids the boards <-> session-join cycle.
+  try {
+    const boards = require("./boards");
+    await boards.updateTrainingsBoard(interaction.client);
+  } catch (e) {
+    console.error("[SessionJoin] Failed to refresh board after join:", e?.message ?? e);
+  }
   return true;
 }
 

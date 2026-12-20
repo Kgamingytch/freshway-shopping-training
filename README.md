@@ -57,7 +57,9 @@ npm run dev
 | `FRESHWAY_ROLE_TM` | ❌ | Training Manager role ID (falls back to Management) |
 | `FRESHWAY_ROLE_TRAINING_LEADERSHIP` | ❌ | Training Leadership role ID (falls back to Management) |
 | `FRESHWAY_VOTE_THRESHOLD` | ❌ | Staff-case auto-resolve threshold (default `5`) |
-| `TRELLO_API_KEY` | ❌ | Trello API key - sessions booked via `/training-booking` are created as cards on the FreshWay Trello board (best effort) |
+| `FRESHWAY_PING` | ❌ | Ping used for shift/announcement mentions: `<@userId>`, `<@&roleId>`, `@everyone`, `@here`, `user:<id>` or `role:<id>`. Default is `<@1189124850913116212>` (Kgamingytch) for testing |
+| `FRESHWAY_PORTAL_URL` | ❌ | FreshWay site base URL for the **View on Portal** link (default `https://freshwayroblox.com`, links to `/sessions`) |
+| `TRELLO_API_KEY` | ❌ | Trello API key - sessions booked via `/training-booking` are created, updated and removed as cards on the FreshWay Trello board (best effort) |
 | `TRELLO_TOKEN` | ❌ | Trello API token (same as the website's) |
 | `TRELLO_BOARD_ID` | ❌ | Optional Trello board id (the sessions list id is fixed) |
 
@@ -96,8 +98,13 @@ message when the content actually changed, so nothing is spammed.
   renders all buttons below every embed in a message, so each session gets
   its own message. Creating/deleting a session, or someone joining/leaving,
   updates the board immediately (including the Co-Hosts / Helpers lines).
-- **Timetable board** - full schedule with a **Refresh** button (and a
-  **View on Portal** link when `FRESHWAY_PORTAL_URL` is set).
+- **Timetable board** - full schedule with a **Refresh** button and a
+  **View on Portal** link to `FRESHWAY_PORTAL_URL` (`/sessions`, defaults to
+  https://freshwayroblox.com).
+
+Host Roblox avatars show as thumbnails on the trainings, timetable and public
+board session cards. New sessions ping `FRESHWAY_PING` when first posted to the
+trainings board.
 
 Session lifecycle notices (status changes, deletions) are logged to the
 **logs** channel, not the trainings channel.
@@ -121,9 +128,9 @@ Session lifecycle notices (status changes, deletions) are logged to the
 ## Slash commands
 
 - `/ping` - latency check
-- `/announce <title> <description> [channel]` - post a FreshWay embed (Trainer/Staff/Management)
+- `/announce <title> <description> [channel]` - post a FreshWay embed (Trainer/Staff/Management). Posts to the trainings channel ping `FRESHWAY_PING`
 - `/punish <user> <type> <reason>` - issue a punishment (Trainer/Staff/Management)
-- `/timetable` - post the training schedule to the timetable channel as an embed with a **Refresh** button (and a **View on Portal** link when `FRESHWAY_PORTAL_URL` is set). With no sessions it just says no sessions are scheduled.
+- `/timetable` - post (or refresh) the training schedule board in the timetable channel (with a **View on Portal** link to `FRESHWAY_PORTAL_URL`). With no sessions it just says no sessions are scheduled.
 - `/verify-setup` - post the Training Division verification welcome embed to the verification channel (Trainer/Staff/Management)
 - `/training-booking` - book a training session or shift. Opens a **session-type select menu** (Training, Store Shift, Promotional Shift, Community Event) and a **Cancel** button; picking a type opens the booking **modal** (title, when, game link, description, max participants). The session is created straight into Supabase (same system as the portal, host = you), synced to the **Trello board** as a card (when `TRELLO_API_KEY`/`TRELLO_TOKEN` are set), and appears on the trainings board with a **Manage** button (Trainer/Staff/Management)
 - `/voting` - open a staff case for a Training Leadership vote (TM only)
