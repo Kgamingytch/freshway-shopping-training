@@ -35,6 +35,7 @@ const { sendDiscordDm } = require("./dms");
 const config = require("../config");
 const E = require("./emojis");
 const subStore = require("./sub-store");
+const { getRobloxAvatarForProfile } = require("./roblox-avatars");
 
 // ---------- Subscription accessors (Supabase-backed, file fallback) ----------
 
@@ -68,86 +69,8 @@ const PB_UNSUB_ALL_ID = "pb_unsub_all";
 // resolvable Roblox avatar.
 const SHIFT_IMAGE_URL = process.env.FRESHWAY_SHIFT_IMAGE_URL?.trim() || null;
 
-// ---------- Host Roblox avatar headshots (cached) ----------
-
-// host_user_id (profiles.id) -> headshot imageUrl (or null if unresolvable).
-const avatarCache = new Map();
-const AVATAR_TTL_MS = 30 * 60 * 1000; // 30 minutes
-const robloxIdCache = new Map(); // roblox username -> roblox user id
-
-function cacheGet(map, key) {
-  const hit = map.get(key);
-  if (hit && Date.now() - hit.t < AVATAR_TTL_MS) return hit.v;
-  if (hit) map.delete(key);
-  return undefined;
-}
-
-function cacheSet(map, key, value) {
-  map.set(key, { v: value, t: Date.now() });
-}
-
-const ROBLOX_FETCH = {
-  headers: { "User-Agent": "FreshWayShoppingBot/1.0" },
-  signal: AbortSignal.timeout(8000),
-};
-
-/** Resolve a Roblox username to a Roblox user id (cached). */
-async function robloxUserIdForUsername(username) {
-  const cached = cacheGet(robloxIdCache, username);
-  if (cached !== undefined) return cached;
-  let id = null;
-  try {
-    const res = await fetch("https://users.roblox.com/v1/usernames/users", {
-      method: "POST",
-      headers: { ...ROBLOX_FETCH.headers, "Content-Type": "application/json" },
-      body: JSON.stringify({ usernames: [username], excludeBannedUsers: false }),
-      signal: ROBLOX_FETCH.signal,
-    });
-    if (res.ok) {
-      const json = await res.json();
-      id = json?.data?.[0]?.id ?? null;
-    }
-  } catch (e) {
-    console.warn("[PublicBoard] Roblox username lookup failed:", e?.message ?? e);
-  }
-  cacheSet(robloxIdCache, username, id);
-  return id;
-}
-
-/** Get the Roblox headshot URL for a host (profile id), cached. */
-async function hostAvatarUrl(sb, hostUserId) {
-  if (!hostUserId) return null;
-  const cached = cacheGet(avatarCache, hostUserId);
-  if (cached !== undefined) return cached;
-
-  let url = null;
-  try {
-    // roblox_accounts.user_id -> roblox_username
-    const { data } = await sb
-      .from("roblox_accounts")
-      .select("roblox_username")
-      .eq("user_id", hostUserId)
-      .maybeSingle();
-    const username = data?.roblox_username;
-    if (username) {
-      const robloxId = await robloxUserIdForUsername(username);
-      if (robloxId) {
-        const res = await fetch(
-          `https://thumbnails.roblox.com/v1/users/avatar-headshot?userIds=${robloxId}&size=150x150&format=Png&isCircular=false`,
-          ROBLOX_FETCH,
-        );
-        if (res.ok) {
-          const json = await res.json();
-          url = json?.data?.[0]?.imageUrl ?? null;
-        }
-      }
-    }
-  } catch (e) {
-    console.warn("[PublicBoard] Host avatar lookup failed:", e?.message ?? e);
-  }
-  cacheSet(avatarCache, hostUserId, url);
-  return url;
-}
+// Host Roblox avatars are resolved through ./roblox-avatars (shared with
+// the trainings and timetable boards).
 
 // ---------- Persistent state (subscriptions + message ids) ----------
 
@@ -247,7 +170,9 @@ async function fetchPublicSessions(limit = 5) {
   const avatarMap = new Map();
   await Promise.all(
     sessions.map(async (s) => {
-      if (s.host_user_id) avatarMap.set(s.host_user_id, await hostAvatarUrl(sb, s.host_user_id));
+      if (s.host_user_id) {
+        avatarMap.set(s.host_user_id, await getRobloxAvatarForProfile(sb, s.host_user_id));
+      }
     }),
   );
 

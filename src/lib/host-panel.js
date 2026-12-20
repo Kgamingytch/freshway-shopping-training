@@ -28,6 +28,7 @@ const { buildEmbed } = require("./embeds");
 const boards = require("./boards");
 const config = require("../config");
 const { sendLogEmbed } = require("./channels");
+const { updateSessionCard, deleteSessionCard } = require("./trello");
 const E = require("./emojis");
 
 const HOST_STATUS_PREFIX = "host_status:"; // + sessionId (select menu)
@@ -76,6 +77,53 @@ async function resolveHostDiscordId(sb, hostUserId) {
     .eq("id", hostUserId)
     .maybeSingle();
   return profile?.discord_id ?? null;
+}
+
+/** Build the Trello payload for a session (current DB values). */
+async function sessionTrelloPayload(sb, sessionId) {
+  try {
+    const { data: session } = await sb
+      .from("training_sessions")
+      .select("title, session_type, host_user_id, roblox_game_link, description, scheduled_at")
+      .eq("id", sessionId)
+      .maybeSingle();
+    if (!session) return null;
+    let hostName = "";
+    if (session.host_user_id) {
+      const { data: roblox } = await sb
+        .from("roblox_accounts")
+        .select("roblox_username")
+        .eq("user_id", session.host_user_id)
+        .maybeSingle();
+      hostName = roblox?.roblox_username ?? "";
+      if (!hostName) {
+        const { data: profile } = await sb
+          .from("profiles")
+          .select("discord_username")
+          .eq("id", session.host_user_id)
+          .maybeSingle();
+        hostName = profile?.discord_username ?? "";
+      }
+    }
+    return {
+      sessionId,
+      title: session.title,
+      hostName,
+      gameLink: session.roblox_game_link,
+      description: session.description,
+      scheduledAt: session.scheduled_at,
+      sessionType: session.session_type,
+    };
+  } catch (e) {
+    console.error("[HostPanel] Failed to build Trello payload:", e?.message ?? e);
+    return null;
+  }
+}
+
+/** Push the session's current values to its Trello card (best effort). */
+async function syncTrelloForSession(sb, sessionId) {
+  const payload = await sessionTrelloPayload(sb, sessionId);
+  if (payload) await updateSessionCard(payload);
 }
 
 /** Is this Discord user the host of the session? */
@@ -238,15 +286,16 @@ async function handleHostTimeButton(interaction, sessionId) {
 
 /** Time modal submit. */
 async function handleHostTimeModal(interaction, sessionId) {
+  await interaction.deferReply({ flags: MessageFlags.Ephemeral });
   const raw = interaction.fields.getTextInputValue("host_time_value")?.trim();
   const when = new Date(raw);
   if (Number.isNaN(when.getTime())) {
-    return interaction.reply({
+    return interaction.editReply({
       content: `${E.cross} Could not parse that date. Use e.g. \`2026-09-30 18:00 UTC\`.`,
-      flags: MessageFlags.Ephemeral,
     });
   }
   const sb = getSupabase();
+  if (!sb) return interaction.editReply({ content: `${E.cross} Database unavailable.` });
   const { data: session } = await sb
     .from("training_sessions")
     .select("title")
@@ -257,13 +306,15 @@ async function handleHostTimeModal(interaction, sessionId) {
     .update({ scheduled_at: when.toISOString(), updated_at: new Date().toISOString() })
     .eq("id", sessionId);
   if (error) {
-    return interaction.reply({ content: `${E.cross} Failed to update time.`, flags: MessageFlags.Ephemeral });
+    return interaction.editReply({ content: `${E.cross} Failed to update time.` });
   }
-  await afterChange(interaction.client, sessionId, { notify: true });
-  await interaction.reply({
+  await interaction.editReply({
     content: `${E.check} **${session?.title ?? "Session"}** is now scheduled for <t:${Math.floor(when.getTime() / 1000)}:F>.`,
-    flags: MessageFlags.Ephemeral,
   });
+  await syncTrelloForSession(sb, sessionId);
+  // Only refresh boards here - this is not a status change, so do not send
+  // a bogus "status changed" log or subscriber DM.
+  await afterChange(interaction.client, sessionId, {});
   await auditHostAction(interaction.client, {
     hostTag: `<@${interaction.user.id}>`,
     sessionTitle: session?.title ?? "Session",
@@ -275,6 +326,16 @@ async function handleHostTimeModal(interaction, sessionId) {
 
 /** "Change Type" button -> open modal. */
 async function handleHostTypeButton(interaction, sessionId) {
+  const sb = getSupabase();
+  let current = "Training";
+  if (sb) {
+    const { data } = await sb
+      .from("training_sessions")
+      .select("session_type")
+      .eq("id", sessionId)
+      .maybeSingle();
+    if (data?.session_type) current = data.session_type;
+  }
   const modal = new ModalBuilder()
     .setCustomId(HOST_TYPE_MODAL + sessionId)
     .setTitle("Change session type")
@@ -284,7 +345,7 @@ async function handleHostTypeButton(interaction, sessionId) {
           .setCustomId("host_type_value")
           .setLabel("Session type")
           .setStyle(TextInputStyle.Short)
-          .setValue("Store Colleague Training")
+          .setValue(current)
           .setRequired(true),
       ),
     );
@@ -294,8 +355,13 @@ async function handleHostTypeButton(interaction, sessionId) {
 
 /** Type modal submit. */
 async function handleHostTypeModal(interaction, sessionId) {
+  await interaction.deferReply({ flags: MessageFlags.Ephemeral });
   const newType = interaction.fields.getTextInputValue("host_type_value")?.trim();
+  if (!newType) {
+    return interaction.editReply({ content: `${E.cross} Please enter a session type.` });
+  }
   const sb = getSupabase();
+  if (!sb) return interaction.editReply({ content: `${E.cross} Database unavailable.` });
   const { data: session } = await sb
     .from("training_sessions")
     .select("title")
@@ -306,13 +372,13 @@ async function handleHostTypeModal(interaction, sessionId) {
     .update({ session_type: newType, updated_at: new Date().toISOString() })
     .eq("id", sessionId);
   if (error) {
-    return interaction.reply({ content: `${E.cross} Failed to update type.`, flags: MessageFlags.Ephemeral });
+    return interaction.editReply({ content: `${E.cross} Failed to update type.` });
   }
-  await afterChange(interaction.client, sessionId, {});
-  await interaction.reply({
+  await interaction.editReply({
     content: `${E.check} **${session?.title ?? "Session"}** type updated to **${newType}**.`,
-    flags: MessageFlags.Ephemeral,
   });
+  await syncTrelloForSession(sb, sessionId);
+  await afterChange(interaction.client, sessionId, {});
   await auditHostAction(interaction.client, {
     hostTag: `<@${interaction.user.id}>`,
     sessionTitle: session?.title ?? "Session",
@@ -370,6 +436,13 @@ async function handleHostCancel(interaction, sessionId) {
     content: `${E.check} **${session.title}** has been cancelled and removed from all boards.`,
     components: [],
   });
+  // Remove the Trello card and any signups for the deleted session.
+  await deleteSessionCard(sessionId);
+  try {
+    await sb.from("training_session_signups").delete().eq("session_id", sessionId);
+  } catch (e) {
+    console.error("[HostPanel] Failed to clear signups:", e?.message ?? e);
+  }
   await auditHostAction(interaction.client, {
     hostTag: `<@${interaction.user.id}>`,
     sessionTitle: session.title,
@@ -461,7 +534,7 @@ async function handleHostPanelInteraction(interaction) {
     await handleHostTimeButton(interaction, sessionId);
   } else if (id.startsWith(HOST_TYPE_PREFIX)) {
     await handleHostTypeButton(interaction, sessionId);
-  } else if (id.startsWith(HOST_CANCEL_PREFIX)) {
+  } else if (id.startsWith(HOST_CANCEL_CONFIRM_PREFIX) || id.startsWith(HOST_CANCEL_PREFIX)) {
     await handleHostCancel(interaction, sessionId);
   } else if (id.startsWith(HOST_TIME_MODAL)) {
     await handleHostTimeModal(interaction, sessionId);
