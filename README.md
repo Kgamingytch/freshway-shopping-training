@@ -49,7 +49,7 @@ npm run dev
 | `FRESHWAY_CHANNEL_VERIFICATION_REVIEWS` | ❌ | Verification review channel (defaults to `1525794994932154449`) |
 | `FRESHWAY_CHANNEL_VOTING` | ❌ | Staff-case voting channel (defaults to `1525791566919110736`) |
 | `FRESHWAY_CHANNEL_MESSAGE_LOGS` | ❌ | Edited/deleted message log channel (defaults to `1525794474846982275`) |
-| `FRESHWAY_CHANNEL_PUBLIC_BOARD` | ❌ | Public Training Board channel with a Subscribe button for DM updates (defaults to `1520453406781734942`) |
+| `FRESHWAY_CHANNEL_PUBLIC_BOARD` | ❌ | Training Board channel (trainings only) with Subscribe buttons for DM updates (defaults to `1520453406781734942`) |
 | `FRESHWAY_ROLE_TRAINER` | ✅ | Certified Trainer role ID |
 | `FRESHWAY_ROLE_STAFF` | ❌ | Staff role ID (command access) |
 | `FRESHWAY_ROLE_MANAGEMENT` | ❌ | Management role ID (command access) |
@@ -126,20 +126,23 @@ message when the content actually changed, so nothing is spammed.
   https://freshwayroblox.com).
 
 Host Roblox avatars show as thumbnails on the trainings, timetable and public
-board session cards. New sessions ping `FRESHWAY_PING` when first posted to the
-trainings board.
+board session cards. The trainings-channel board is the **shift board** and
+shows shifts only; trainings do not appear there. New shifts ping
+`FRESHWAY_PING` when first posted to the shift board. Trainings never ping.
 
 Session lifecycle notices (status changes, deletions) are logged to the
 **logs** channel, not the trainings channel.
 
-- **Public Training Board** - a read-only board in its own channel that
-  everyone can see: the "Training Board" header embed (with the training
-  emoji) and the **Subscribe to training's** button under it, then one
-  embed per session (host, time, status, game, Co-Hosts, Helpers, no
-  buttons). Subscribers get a DM whenever a session is added, changes
-  status (pending / scheduled / ongoing / completed / cancelled), or is
-  removed. Subscriptions persist across restarts (`data/public-board.json`).
+- **Training Board** (public board) - the training board in its own channel
+  (default `1520453406781734942`). Shows **trainings only**, with the
+  "Training Board" header and per-session Subscribe buttons. Subscribers get
+  a DM whenever a training is added, changes status (pending / scheduled /
+  ongoing / completed / cancelled), or is removed. Subscriptions and the
+  board message id persist across restarts (`data/public-board.json`).
   Refreshed every 20 seconds together with the other boards.
+
+Both boards edit their existing messages in place, including after a restart.
+If a board message was deleted, the bot posts a new one and saves its new id.
 
 ## Scheduled tasks
 
@@ -225,7 +228,7 @@ src/
     ├── dms.js            # DM sending
     ├── roles.js          # Role add/remove
     ├── notifications.js  # All notification templates (session, cert, punishment, reports, reminders)
-    ├── presence.js       # Bot activity with live metrics
+    ├── presence.js       # Bot activity with live metrics from Supabase
     ├── avatar.js         # Discord user profile/avatar lookups
     ├── verification.js   # Training Division verification flow
     ├── voting.js         # Staff-case voting system
