@@ -2,10 +2,10 @@
 // Training booking flow (the /training-booking command).
 //
 // The command opens an ephemeral message with a session-type select menu
-// (Discord v2 component) and a Cancel button. Choosing a type opens the
-// booking modal (title, when, game link, description, max participants).
-// On submit the session is created in Supabase and the live boards are
-// refreshed - the same system the portal uses.
+// and a Cancel button. Choosing a type opens the booking modal (title, when,
+// game link, description, max participants). On submit the session is
+// created in Supabase, synced to Trello, and the live boards are refreshed -
+// the same system the portal uses.
 
 const {
   ActionRowBuilder,
@@ -19,8 +19,9 @@ const {
 } = require("discord.js");
 const { getSupabase } = require("./supabase");
 const { notifySessionCreated } = require("./notifications");
+const { createSessionCard } = require("./trello");
 
-const SESSION_TYPES = ["Store Colleague Training","Security Guard Training"];
+const SESSION_TYPES = ["Training", "Store Shift", "Promotional Shift", "Community Event"];
 
 const BOOKING_SELECT_ID = "booking_type_select";
 const BOOKING_CANCEL_ID = "booking_cancel";
@@ -166,6 +167,13 @@ async function handleBookingModal(interaction) {
     console.error("[Booking] Failed to resolve host profile:", e?.message ?? e);
   }
 
+  if (!hostUserId) {
+    return interaction.editReply({
+      content:
+        "Your Discord account is not linked to a FreshWay profile - link it on the FreshWay site first so you can host and manage the session.",
+    });
+  }
+
   const sessionType = typeFromModalCustomId(interaction.customId);
 
   let session = null;
@@ -197,32 +205,19 @@ async function handleBookingModal(interaction) {
     });
   }
 
-  // Ask the website to sync the new session to Trello. Trello credentials stay
-  // on the website and are never stored on or required by the bot.
-  try {
-    const base = process.env.FRESHWAY_SITE_URL?.trim().replace(/\/+$/, "");
-    const secret = process.env.FRESHWAY_BOT_API_SECRET?.trim();
-    if (!base || !secret) {
-      console.warn("[Booking] FRESHWAY_SITE_URL / FRESHWAY_BOT_API_SECRET not set - skipping website Trello sync");
-    } else {
-      const trelloResponse = await fetch(`${base}/api/training/trello-sync`, {
-        method: "POST",
-        headers: { "Content-Type": "application/json", "x-bot-secret": secret },
-        body: JSON.stringify({
-          sessionId: session.id,
-          title,
-          hostName,
-          gameLink: gameLink || null,
-          description: description || null,
-          scheduledAt,
-        }),
-      });
-      if (!trelloResponse.ok) {
-        console.error(`[Booking] Website Trello sync returned HTTP ${trelloResponse.status}`);
-      }
-    }
-  } catch (e) {
-    console.error("[Booking] Website Trello sync failed:", e?.message ?? e);
+  // Sync the new session to the Trello board (best effort, same card shape
+  // as the portal so cards can be found by "Site Session ID").
+  const trelloResult = await createSessionCard({
+    sessionId: session.id,
+    title,
+    hostName,
+    gameLink: gameLink || null,
+    description: description || null,
+    scheduledAt,
+    sessionType,
+  });
+  if (!trelloResult.ok && trelloResult.error !== "Trello not configured") {
+    console.warn(`[Booking] Trello card was not created: ${trelloResult.error}`);
   }
 
   await notifySessionCreated(interaction.client, session.id);
