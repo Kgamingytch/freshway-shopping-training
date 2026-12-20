@@ -36,6 +36,7 @@ const config = require("../config");
 const E = require("./emojis");
 const subStore = require("./sub-store");
 const { getRobloxAvatarForProfile } = require("./roblox-avatars");
+const { isTraining } = require("./session-types");
 
 // ---------- Subscription accessors (Supabase-backed, file fallback) ----------
 
@@ -130,6 +131,8 @@ function saveState(state) {
 
 /** Fetch upcoming public sessions (pending + scheduled + ongoing). */
 async function fetchPublicSessions(limit = 5) {
+  // Fetch a wider window before filtering so the training board still gets a
+  // full list when shifts are mixed into the same table.
   const sb = getSupabase();
   if (!sb) {
     console.warn("[PublicBoard] Supabase not configured - cannot fetch sessions");
@@ -143,8 +146,8 @@ async function fetchPublicSessions(limit = 5) {
     )
     .in("status", ["pending", "scheduled", "ongoing"])
     .order("scheduled_at", { ascending: true, nullsFirst: false })
-    .limit(limit);
-  const sessions = data ?? [];
+    .limit(Math.max(limit * 4, 50));
+  const sessions = (data ?? []).filter(isTraining).slice(0, limit);
 
   // Resolve host / co-host / helper identities. Prefer a Discord mention
   // (profiles.discord_id), fall back to Roblox username, then Discord name.
@@ -310,12 +313,27 @@ function buildV2Components(sessions, client) {
 // Last posted session signature (module level). Guards against pointless
 // edits from the 20s scheduler; resets on restart (one extra edit, fine).
 let lastSignature = null;
+let publicBoardQueue = Promise.resolve();
 
 /**
- * Update the public board message in place. The old multi-message embed
- * layout is cleaned up automatically.
+ * Serialise board updates so two triggers never post a new board at the
+ * same time (for example a restart refresh plus a session notification).
  */
-async function updatePublicBoard(client) {
+function updatePublicBoard(client) {
+  const run = publicBoardQueue.then(
+    () => runPublicBoardUpdate(client),
+    () => runPublicBoardUpdate(client),
+  );
+  publicBoardQueue = run.catch(() => {});
+  return run;
+}
+
+/**
+ * Update the public training board message in place. The old multi-message
+ * embed layout is cleaned up automatically. Saves the message id and adopts
+ * an existing board message after a restart or a deleted message.
+ */
+async function runPublicBoardUpdate(client) {
   const channelId = config.channels.publicBoard();
   if (!channelId) {
     return { ok: false, count: 0, changed: false, error: "public board channel not configured" };
@@ -334,26 +352,30 @@ async function updatePublicBoard(client) {
   }
 
   const state = loadState();
-  const stateBefore = JSON.stringify(state);
   const signature = JSON.stringify(sessions);
 
   const isV2 = (m) => m.author?.id === client.user.id && m.flags?.has?.(MessageFlags.IsComponentsV2);
   const isBot = (m) => m.author?.id === client.user.id;
+  const fetched = [
+    ...(await channel.messages.fetch({ limit: 100 }).catch(() => new Map())).values(),
+  ];
 
-  // Resolve the V2 board message: state id -> adopt any V2 message -> none.
+  // Resolve the board message: saved id -> adopt existing V2 message -> none.
   let board = null;
   if (state.messages.v2) {
-    board = (await channel.messages.fetch(state.messages.v2).catch(() => null)) ?? null;
+    const saved = await channel.messages.fetch(state.messages.v2).catch(() => null);
+    if (saved && isV2(saved)) board = saved;
   }
-  if (!board) {
-    board =
-      [...(await channel.messages.fetch({ limit: 30 }).catch(() => new Map())).values()].find(
-        isV2,
-      ) ?? null;
+  if (!board) board = fetched.find(isV2) ?? null;
+
+  // Remove duplicate board messages (for example from an old restart).
+  for (const m of fetched) {
+    if (m.id !== board?.id && isV2(m)) await m.delete().catch(() => {});
   }
 
   const payload = {
     flags: MessageFlags.IsComponentsV2,
+    allowedMentions: { parse: [] },
     components: buildV2Components(sessions, client),
   };
 
@@ -375,10 +397,15 @@ async function updatePublicBoard(client) {
     });
     lastSignature = signature;
   }
-  if (board) state.messages.v2 = board.id;
+
+  if (board && state.messages.v2 !== board.id) {
+    const fresh = loadState();
+    fresh.messages.v2 = board.id;
+    saveState(fresh);
+  }
 
   // Clean up old-layout bot messages (embed header/session messages).
-  for (const m of [...(await channel.messages.fetch({ limit: 30 }).catch(() => new Map())).values()]) {
+  for (const m of fetched) {
     const oldStyle =
       isBot(m) &&
       m.id !== board?.id &&
@@ -389,9 +416,8 @@ async function updatePublicBoard(client) {
     if (oldStyle) await m.delete().catch(() => {});
   }
 
-  if (JSON.stringify(state) !== stateBefore) saveState(state);
   console.log(
-    `[PublicBoard] Updated in ${channelId} (${sessions.length} session${sessions.length === 1 ? "" : "s"})`,
+    `[PublicBoard] Updated in ${channelId} (${sessions.length} training${sessions.length === 1 ? "" : "s"})`,
   );
   return { ok: true, count: sessions.length, changed: true };
 }
