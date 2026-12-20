@@ -11,36 +11,31 @@
 //   scheduler                       → auto-updates every 20 seconds
 
 const boards = require("./boards");
-const config = require("../config");
 
 const TIMETABLE_REFRESH_ID = boards.TIMETABLE_REFRESH_ID;
 const fetchUpcomingSessions = boards.fetchBoardSessions;
 const buildTimetableEmbed = boards.buildTimetableBoardEmbed;
 const buildTimetableRow = boards.buildTimetableRow;
 
-/** Post the timetable to a channel (defaults to the configured one). */
+/** Post (or refresh in place) the timetable board in the configured channel. */
 async function postTimetable(client, { channelId } = {}) {
-  const id = channelId || config.channels.timetable();
-  if (!id) {
-    console.warn("[Timetable] No timetable channel configured (FRESHWAY_CHANNEL_TIMETABLE)");
-    return { ok: false, count: 0, error: "Timetable channel not configured" };
+  if (channelId) {
+    const channel = await client.channels.fetch(channelId).catch(() => null);
+    if (!channel || !channel.isTextBased()) {
+      console.warn(`[Timetable] Channel ${channelId} not found or not a text channel`);
+      return { ok: false, count: 0, error: "Timetable channel not found" };
+    }
+    const sessions = await fetchUpcomingSessions();
+    const sent = await channel.send(boards.buildTimetableV2Payload(sessions, client)).catch((e) => {
+      console.error("[Timetable] Failed to send:", e);
+      return null;
+    });
+    if (!sent) return { ok: false, count: 0, error: "Failed to send" };
+    return { ok: true, count: sessions.length };
   }
 
-  const channel = await client.channels.fetch(id).catch(() => null);
-  if (!channel || !channel.isTextBased()) {
-    console.warn(`[Timetable] Channel ${id} not found or not a text channel`);
-    return { ok: false, count: 0, error: "Timetable channel not found" };
-  }
-
-  const sessions = await fetchUpcomingSessions();
-  const sent = await channel.send(boards.buildTimetableV2Payload(sessions, client)).catch((e) => {
-    console.error("[Timetable] Failed to send:", e);
-    return null;
-  });
-
-  if (!sent) return { ok: false, count: 0, error: "Failed to send" };
-  console.log(`[Timetable] Posted ${sessions.length} session(s) to ${id}`);
-  return { ok: true, count: sessions.length };
+  const result = await boards.updateTimetableBoard(client);
+  return { ok: result.ok, count: result.count, ...(result.error ? { error: result.error } : {}) };
 }
 
 /** Re-fetch and edit an existing timetable message in place (Refresh button). */
