@@ -79,6 +79,28 @@ function saveShiftState(state) {
   }
 }
 
+// Saved timetable board message id so a restart edits the same message in
+// place and a deleted board message is reposted with its new id saved.
+const TIMETABLE_DATA_FILE = path.join(SHIFT_DATA_DIR, "timetable-board.json");
+
+function loadTimetableState() {
+  try {
+    const parsed = JSON.parse(fs.readFileSync(TIMETABLE_DATA_FILE, "utf8"));
+    return { messageId: typeof parsed.messageId === "string" ? parsed.messageId : null };
+  } catch {
+    return { messageId: null };
+  }
+}
+
+function saveTimetableState(state) {
+  try {
+    fs.mkdirSync(SHIFT_DATA_DIR, { recursive: true });
+    fs.writeFileSync(TIMETABLE_DATA_FILE, JSON.stringify(state, null, 2));
+  } catch (e) {
+    console.error("[Boards] Failed to save timetable board state:", e?.message ?? e);
+  }
+}
+
 function portalBase() {
   return config.site.url();
 }
@@ -660,9 +682,19 @@ async function autoUpdateBoard(client, { channelKey, markerId, buildEmbedsFn, bu
   return { ok: true, count: sessions.length, changed: true };
 }
 
-/** Refresh the trainings channel board (session list + join buttons). */
+let timetableBoardQueue = Promise.resolve();
+
 /** Refresh the timetable channel board (V2 message, edits in place). */
-async function updateTimetableBoard(client) {
+function updateTimetableBoard(client) {
+  const run = timetableBoardQueue.then(
+    () => runTimetableBoardUpdate(client),
+    () => runTimetableBoardUpdate(client),
+  );
+  timetableBoardQueue = run.catch(() => {});
+  return run;
+}
+
+async function runTimetableBoardUpdate(client) {
   const id = config.channels.timetable();
   if (!id) {
     return { ok: false, count: 0, changed: false, error: "timetable channel not configured" };
@@ -684,9 +716,30 @@ async function updateTimetableBoard(client) {
   const isV2 = (m) =>
     m.author?.id === client.user.id && m.flags?.has?.(MessageFlags.IsComponentsV2);
 
+  const state = loadTimetableState();
   const messages = await channel.messages.fetch({ limit: 20 }).catch(() => null);
   const list = messages ? [...messages.values()] : [];
-  let board = list.find(isV2) ?? null;
+  const listById = new Map(list.map((m) => [m.id, m]));
+  const fetchById = async (msgId) => {
+    if (!msgId) return null;
+    if (listById.has(msgId)) return listById.get(msgId);
+    const m = await channel.messages.fetch(msgId).catch(() => null);
+    if (m) listById.set(msgId, m);
+    return m ?? null;
+  };
+
+  // Use the saved message id when it still exists; otherwise adopt an
+  // existing V2 timetable message before posting a new one.
+  let board = null;
+  if (state.messageId) {
+    const saved = await fetchById(state.messageId);
+    if (saved && isV2(saved)) board = saved;
+  }
+  if (!board) board = list.find(isV2) ?? null;
+  // Keep one timetable board; delete leftover duplicate V2 board messages.
+  for (const m of list) {
+    if (m.id !== board?.id && isV2(m)) await m.delete().catch(() => {});
+  }
 
   const sig = JSON.stringify(
     sessions.map((x) => [
@@ -702,20 +755,55 @@ async function updateTimetableBoard(client) {
       x.helperNames,
     ]),
   );
-  if (board && timetableSignatures.get(board.id) === sig) {
-    return { ok: true, count: sessions.length, changed: false };
-  }
-  if (board) {
-    const edited = await board.edit(payload).then(() => true).catch(() => false);
-    if (!edited) board = null;
-  }
+  let changed = false;
   if (!board) {
     board = await channel.send(payload).catch((e) => {
       console.error("[Boards] Timetable: failed to post:", e?.message ?? e);
       return null;
     });
+    if (board) {
+      timetableSignatures.set(board.id, sig);
+      changed = true;
+    }
+  } else if (timetableSignatures.get(board.id) !== sig) {
+    const edited = await board
+      .edit(payload)
+      .then(() => true)
+      .catch((e) => {
+        console.error("[Boards] Timetable: failed to edit existing board:", e?.message ?? e);
+        return false;
+      });
+    if (edited) {
+      timetableSignatures.set(board.id, sig);
+      changed = true;
+    } else {
+      // The board message may have been deleted between the fetch and edit.
+      const stillThere = await channel.messages.fetch(board.id).catch(() => null);
+      if (!stillThere) {
+        board = await channel.send(payload).catch((e) => {
+          console.error("[Boards] Timetable: failed to post:", e?.message ?? e);
+          return null;
+        });
+        if (board) {
+          timetableSignatures.set(board.id, sig);
+          changed = true;
+        }
+      }
+    }
+  } else {
+    return { ok: true, count: sessions.length, changed: false };
   }
-  if (board) timetableSignatures.set(board.id, sig);
+
+  if (board) {
+    if (state.messageId !== board.id) {
+      state.messageId = board.id;
+      saveTimetableState(state);
+      changed = true;
+    }
+  } else if (state.messageId) {
+    state.messageId = null;
+    saveTimetableState(state);
+  }
 
   // Remove legacy embed timetable messages (they carry the Refresh button).
   for (const m of list) {
@@ -732,7 +820,7 @@ async function updateTimetableBoard(client) {
   console.log(
     `[Boards] Timetable updated in ${id} (${sessions.length} session${sessions.length === 1 ? "" : "s"})`,
   );
-  return { ok: true, count: sessions.length, changed: true };
+  return { ok: true, count: sessions.length, changed };
 }
 
 module.exports = {
