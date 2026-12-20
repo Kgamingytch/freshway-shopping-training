@@ -5,8 +5,8 @@ const { canManage } = require("../lib/guards");
 
 module.exports = {
   data: new SlashCommandBuilder()
-    .setName("book")
-    .setDescription("Book a training session"),
+    .setName("training-booking")
+    .setDescription("Book a training session or shift (same system as the portal)"),
 
   async execute(interaction) {
     if (!canManage(interaction)) {

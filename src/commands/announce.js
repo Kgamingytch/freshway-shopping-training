@@ -39,13 +39,14 @@ module.exports = {
     const description = interaction.options.getString("description", true);
     const channelKey = interaction.options.getString("channel") ?? "trainings";
 
-    const mentionRoleId = channelKey === "trainings" ? (config.roles.trainer() ?? undefined) : undefined;
+    // Trainings announcements use the configurable ping (FRESHWAY_PING).
+    const mention = channelKey === "trainings" ? config.ping.mention() : undefined;
 
     const ok = await sendChannelEmbed(interaction.client, {
       channelKey,
       title,
       description,
-      mentionRoleId,
+      mention,
     });
 
     await interaction.editReply({
