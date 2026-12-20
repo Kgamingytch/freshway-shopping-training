@@ -1,41 +1,121 @@
 // [pin]
-// Trello sync - creates, updates and deletes a training-session card on the
-// FreshWay Trello board so sessions booked via /training-booking appear
-// there exactly like sessions created on the portal. Mirrors the portal's
-// src/lib/training/trello.ts (card shape + desc format, including the
+// Trello sync - creates, updates and deletes a booking card on the FreshWay
+// Trello board so sessions booked via /book appear there exactly like
+// sessions created on the portal / in the FreshWay Shopping Roblox game.
+// Mirrors the game's Trello setup (card shape + desc format, including the
 // "Site Session ID" line used to find cards).
 //
-// Configure TRELLO_API_KEY and TRELLO_TOKEN in the environment
-// (TRELLO_BOARD_ID is optional - the sessions list id is fixed).
+// Settings are read at runtime, never hard-coded:
+//   1. Environment variables first: TRELLO_API_KEY, TRELLO_TOKEN,
+//      TRELLO_LIST_ID, TRELLO_BOARD_ID (one shared key/token pair for the
+//      "FreshWay Shopping" board).
+//   2. Otherwise from Supabase table `bot_settings`, row `key = 'trello'`:
+//        api_key, token, list_id, board_id
+//      (edit the row in the Supabase dashboard - no bot restart needed,
+//      the bot re-reads it every minute).
+//
+// The list and board ids default to the "Shifts & Trainings" list on the
+// "FreshWay Shopping" board when neither env nor the settings row has them.
+// Both trainer-panel bookings and shift bookings use this same list.
 
-const SESSIONS_LIST_ID = "6a4139fc5d8dbacc8488dd22";
+const { getSupabase } = require("./supabase");
 
-function trelloCreds() {
-  const key = process.env.TRELLO_API_KEY?.trim();
-  const token = process.env.TRELLO_TOKEN?.trim();
-  if (!key || !token) return null;
-  return { key, token };
+const SETTINGS_TABLE = "bot_settings";
+const SETTINGS_KEY = "trello";
+const DEFAULT_LIST_ID = "6a6b1821a44ae5ae814ea9df"; // Shifts & Trainings
+const DEFAULT_BOARD_ID = "6a6b17f2100a6415446f3ad4"; // FreshWay Shopping
+
+const CONFIG_TTL_MS = 60 * 1000;
+const CONFIG_RETRY_MS = 15 * 1000;
+
+let configCache = null; // { value, expiresAt }
+let settingsWarned = false;
+
+function clean(value) {
+  return typeof value === "string" ? value.trim() : "";
 }
 
-function loggableUrl(path, params) {
-  const safe = new URLSearchParams(params);
-  if (safe.has("key")) safe.set("key", "***");
-  if (safe.has("token")) safe.set("token", "***");
-  return `https://api.trello.com/1${path}?${safe.toString()}`;
+function pick(row, names) {
+  for (const name of names) {
+    const v = clean(row?.[name]);
+    if (v) return v;
+  }
+  return "";
+}
+
+/** Read the `trello` row from Supabase bot_settings (null when unavailable). */
+async function loadSettingsRow() {
+  const sb = getSupabase();
+  if (!sb) return null;
+  try {
+    const { data, error } = await sb
+      .from(SETTINGS_TABLE)
+      .select("*")
+      .eq("key", SETTINGS_KEY)
+      .maybeSingle();
+    if (error) {
+      if (!settingsWarned) {
+        settingsWarned = true;
+        console.warn(
+          `[Trello] Could not read Supabase ${SETTINGS_TABLE} row "${SETTINGS_KEY}": ${error.message}`,
+        );
+      }
+      return null;
+    }
+    settingsWarned = false;
+    return data ?? null;
+  } catch (e) {
+    if (!settingsWarned) {
+      settingsWarned = true;
+      console.warn(`[Trello] Could not read Supabase ${SETTINGS_TABLE}:`, e?.message ?? e);
+    }
+    return null;
+  }
+}
+
+/**
+ * Resolve the effective Trello config: env first, Supabase settings row as
+ * fallback. Cached for a minute (or a few seconds when still unconfigured
+ * so a newly filled row is picked up quickly). Never logs secrets.
+ */
+async function getTrelloConfig({ force = false } = {}) {
+  const now = Date.now();
+  if (!force && configCache && now < configCache.expiresAt) return configCache.value;
+
+  const row = await loadSettingsRow();
+  const apiKey = clean(process.env.TRELLO_API_KEY) || pick(row, ["api_key", "trello_api_key"]);
+  const token = clean(process.env.TRELLO_TOKEN) || pick(row, ["token", "trello_token"]);
+  const listId =
+    clean(process.env.TRELLO_LIST_ID) ||
+    pick(row, ["list_id", "trello_list_id"]) ||
+    DEFAULT_LIST_ID;
+  const boardId =
+    clean(process.env.TRELLO_BOARD_ID) ||
+    pick(row, ["board_id", "trello_board_id"]) ||
+    DEFAULT_BOARD_ID;
+  const configured = Boolean(apiKey && token);
+
+  const value = { apiKey, token, listId, boardId, configured };
+  configCache = { value, expiresAt: now + (configured ? CONFIG_TTL_MS : CONFIG_RETRY_MS) };
+  return value;
+}
+
+function loggableUrl(path) {
+  return `https://api.trello.com/1${path}?key=***&token=***`;
 }
 
 /** Call the Trello REST API. Returns parsed JSON; throws on HTTP errors. */
 async function trelloRequest(method, path, params = {}) {
-  const creds = trelloCreds();
-  if (!creds) throw new Error("Trello not configured");
+  const config = await getTrelloConfig();
+  if (!config.configured) throw new Error("Trello not configured");
 
-  const query = new URLSearchParams({ key: creds.key, token: creds.token });
+  const query = new URLSearchParams({ key: config.apiKey, token: config.token });
   for (const [k, v] of Object.entries(params)) {
     if (v !== undefined && v !== null && v !== "") query.set(k, String(v));
   }
   const url = `https://api.trello.com/1${path}?${query.toString()}`;
   if (method !== "GET") {
-    console.log(`[Trello] ${method} ${path}`, loggableUrl(path, Object.fromEntries(query)));
+    console.log(`[Trello] ${method} ${path}`, loggableUrl(path));
   }
   const res = await fetch(url, { method, signal: AbortSignal.timeout(10000) });
   if (!res.ok) {
@@ -66,7 +146,9 @@ function buildCardFields({ sessionId, title, hostName, gameLink, description, sc
 /** Find the Trello card for a session by its "Site Session ID" line. */
 async function findSessionCard(sessionId) {
   if (!sessionId) return null;
-  const cards = await trelloRequest("GET", `/lists/${SESSIONS_LIST_ID}/cards`, {
+  const config = await getTrelloConfig();
+  if (!config.configured) throw new Error("Trello not configured");
+  const cards = await trelloRequest("GET", `/lists/${config.listId}/cards`, {
     fields: "id,name,desc,due",
   });
   if (!Array.isArray(cards)) return null;
@@ -77,20 +159,28 @@ async function findSessionCard(sessionId) {
   );
 }
 
+/** Shared guard for card operations: return config or a "not configured" result. */
+async function configuredOrWarn() {
+  const config = await getTrelloConfig();
+  if (!config.configured) {
+    console.warn(
+      `[Trello] Not configured - set TRELLO_API_KEY / TRELLO_TOKEN, or fill the Supabase ${SETTINGS_TABLE} row "${SETTINGS_KEY}" (api_key, token). Skipping card sync.`,
+    );
+    return null;
+  }
+  return config;
+}
+
 /**
- * Create a Trello card for a training session. Best-effort: never throws,
+ * Create a Trello card for a booking. Best-effort: never throws,
  * returns { ok } so callers can ignore failures.
  */
 async function createSessionCard(payload) {
-  if (!trelloCreds()) {
-    console.warn("[Trello] TRELLO_API_KEY / TRELLO_TOKEN not set - skipping card creation");
-    return { ok: false, error: "Trello not configured" };
-  }
+  const config = await configuredOrWarn();
+  if (!config) return { ok: false, error: "Trello not configured" };
   try {
     const fields = buildCardFields(payload);
-    const params = { idList: SESSIONS_LIST_ID, ...fields };
-    const boardId = process.env.TRELLO_BOARD_ID?.trim();
-    if (boardId) params.idBoard = boardId;
+    const params = { idList: config.listId, idBoard: config.boardId, ...fields };
     const card = await trelloRequest("POST", "/cards", params);
     console.log(`[Trello] Card created for session ${payload.sessionId}: ${card?.id ?? "?"}`);
     return { ok: true, card };
@@ -101,13 +191,12 @@ async function createSessionCard(payload) {
 }
 
 /**
- * Update the Trello card for a session (or create it when missing).
+ * Update the Trello card for a booking (or create it when missing).
  * Best-effort: never throws.
  */
 async function updateSessionCard(payload) {
-  if (!trelloCreds()) {
-    return { ok: false, error: "Trello not configured" };
-  }
+  const config = await configuredOrWarn();
+  if (!config) return { ok: false, error: "Trello not configured" };
   try {
     const existing = await findSessionCard(payload.sessionId);
     if (!existing) return createSessionCard(payload);
@@ -121,9 +210,10 @@ async function updateSessionCard(payload) {
   }
 }
 
-/** Delete the Trello card for a session (if one exists). Best-effort. */
+/** Delete the Trello card for a booking (if one exists). Best-effort. */
 async function deleteSessionCard(sessionId) {
-  if (!trelloCreds()) return { ok: false, error: "Trello not configured" };
+  const config = await configuredOrWarn();
+  if (!config) return { ok: false, error: "Trello not configured" };
   try {
     const existing = await findSessionCard(sessionId);
     if (!existing) return { ok: true, deleted: false };
@@ -137,7 +227,11 @@ async function deleteSessionCard(sessionId) {
 }
 
 module.exports = {
-  SESSIONS_LIST_ID,
+  SETTINGS_TABLE,
+  SETTINGS_KEY,
+  DEFAULT_LIST_ID,
+  DEFAULT_BOARD_ID,
+  getTrelloConfig,
   buildCardFields,
   findSessionCard,
   createSessionCard,

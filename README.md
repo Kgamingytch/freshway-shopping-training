@@ -59,9 +59,32 @@ npm run dev
 | `FRESHWAY_VOTE_THRESHOLD` | ❌ | Staff-case auto-resolve threshold (default `5`) |
 | `FRESHWAY_PING` | ❌ | Ping used for shift/announcement mentions: `<@userId>`, `<@&roleId>`, `@everyone`, `@here`, `user:<id>` or `role:<id>`. Default is `<@1189124850913116212>` (Kgamingytch) for testing |
 | `FRESHWAY_PORTAL_URL` | ❌ | FreshWay site base URL for the **View on Portal** link (default `https://freshwayroblox.com`, links to `/sessions`) |
-| `TRELLO_API_KEY` | ❌ | Trello API key - sessions booked via `/training-booking` are created, updated and removed as cards on the FreshWay Trello board (best effort) |
-| `TRELLO_TOKEN` | ❌ | Trello API token (same as the website's) |
-| `TRELLO_BOARD_ID` | ❌ | Optional Trello board id (the sessions list id is fixed) |
+| `TRELLO_API_KEY` | ❌ | Trello API key for the FreshWay Shopping board. Optional - if unset, read from the Supabase `bot_settings` row `trello` (`api_key`) |
+| `TRELLO_TOKEN` | ❌ | Trello API token. Optional - if unset, read from the Supabase `bot_settings` row `trello` (`token`) |
+| `TRELLO_LIST_ID` | ❌ | Optional list id; default `6a6b1821a44ae5ae814ea9df` ("Shifts & Trainings") or the `list_id` field in `bot_settings` |
+| `TRELLO_BOARD_ID` | ❌ | Optional board id; default `6a6b17f2100a6415446f3ad4` ("FreshWay Shopping") or the `board_id` field in `bot_settings` |
+
+## Trello setup (Supabase `bot_settings`)
+
+Trello credentials are read at runtime: environment variables first, then the
+Supabase table `bot_settings`, row `key = 'trello'`:
+
+| Field | Value |
+|---|---|
+| `key` | `trello` |
+| `api_key` | Trello API key |
+| `token` | Trello API token |
+| `list_id` | `6a6b1821a44ae5ae814ea9df` ("Shifts & Trainings") |
+| `board_id` | `6a6b17f2100a6415446f3ad4` ("FreshWay Shopping") |
+
+Run [`sql/bot_settings.sql`](sql/bot_settings.sql) once in the Supabase SQL
+editor. It creates the table, turns on RLS (service role only) and makes the
+`trello` row with the list and board ids. Then open **Table Editor →
+bot_settings → trello** in the Supabase dashboard and fill `api_key` and
+`token`. Do not commit real keys. The bot re-reads the row every minute, so a
+change needs no restart. Both trainer-panel bookings and shift bookings create
+cards in this same "Shifts & Trainings" list; time/type changes update the
+card and cancelling the session deletes it.
 
 ## HTTP API
 
@@ -132,7 +155,7 @@ Session lifecycle notices (status changes, deletions) are logged to the
 - `/punish <user> <type> <reason>` - issue a punishment (Trainer/Staff/Management)
 - `/timetable` - post (or refresh) the training schedule board in the timetable channel (with a **View on Portal** link to `FRESHWAY_PORTAL_URL`). With no sessions it just says no sessions are scheduled.
 - `/verify-setup` - post the Training Division verification welcome embed to the verification channel (Trainer/Staff/Management)
-- `/training-booking` - book a training session or shift. Opens a **session-type select menu** (Training, Store Shift, Promotional Shift, Community Event) and a **Cancel** button; picking a type opens the booking **modal** (title, when, game link, description, max participants). The session is created straight into Supabase (same system as the portal, host = you), synced to the **Trello board** as a card (when `TRELLO_API_KEY`/`TRELLO_TOKEN` are set), and appears on the trainings board with a **Manage** button (Trainer/Staff/Management)
+- `/book` - book a training session or shift. Opens a **booking-type select menu** (labels from `config.booking.types` in `src/config.js`: Training, Security, Store Colleague, Shift, Promotion Shift) and a **Cancel** button; picking a type opens the booking **modal** (title, when, game link, description, max participants). The session is created straight into Supabase (same system as the portal, host = you), synced to the **Trello board** as a card, and appears on the trainings board with a **Manage** button (Trainer/Staff/Management)
 - `/voting` - open a staff case for a Training Leadership vote (TM only)
 - `/punishment-issue` - coming soon (formats still being worked on)
 - `/trial-referral` - unavailable at the moment
@@ -185,7 +208,7 @@ src/
 │   ├── punish.js
 │   ├── timetable.js
 │   ├── verify.js
-│   ├── training-booking.js
+│   ├── book.js
 │   ├── voting.js
 │   ├── punishment-issue.js
 │   └── trial-referral.js
