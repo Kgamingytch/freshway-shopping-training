@@ -21,11 +21,14 @@ const {
   ButtonStyle,
   ContainerBuilder,
   MessageFlags,
+  SectionBuilder,
   SeparatorBuilder,
   SeparatorSpacingSize,
   TextDisplayBuilder,
+  ThumbnailBuilder,
 } = require("discord.js");
 const { getSupabase } = require("./supabase");
+const { getRobloxAvatarForProfile } = require("./roblox-avatars");
 const { buildEmbed } = require("./embeds");
 const E = require("./emojis");
 const { buildSessionManageRow, MANAGE_PREFIX } = require("./session-join");
@@ -39,10 +42,11 @@ const TRAININGS_REFRESH_ID = "trainings_board_refresh";
 // own embed. The board is a header message (title + Refresh button) plus
 // one message per session.
 const HEADER_TITLE = "Upcoming Training Sessions";
+const timetableSignatures = new Map(); // message id -> last rendered signature
 const NO_SESSIONS_DESC = "> **No sessions scheduled.**";
 
 function portalBase() {
-  return process.env.FRESHWAY_PORTAL_URL?.trim().replace(/\/+$/, "") || null;
+  return config.site.url();
 }
 
 /** Fetch upcoming sessions (scheduled + ongoing) with host names. */
@@ -56,8 +60,8 @@ async function fetchBoardSessions(limit = 10) {
   const { data } = await sb
     .from("training_sessions")
     .select("id, title, session_type, status, scheduled_at, host_user_id, co_host_user_ids, helper_user_ids, roblox_game_link")
-    .in("status", ["scheduled", "ongoing"])
-    .order("scheduled_at", { ascending: true })
+    .in("status", ["pending", "scheduled", "ongoing"])
+    .order("scheduled_at", { ascending: true, nullsFirst: false })
     .limit(limit);
   const sessions = data ?? [];
 
@@ -80,6 +84,16 @@ async function fetchBoardSessions(limit = 10) {
     profileMap = new Map((profiles.data ?? []).map((p) => [p.id, p]));
     robloxMap = new Map((roblox.data ?? []).map((r) => [r.user_id, r.roblox_username]));
   }
+  // Resolve host Roblox avatars (in parallel; cached).
+  const avatarMap = new Map();
+  await Promise.all(
+    sessions.map(async (s) => {
+      if (s.host_user_id) {
+        avatarMap.set(s.host_user_id, await getRobloxAvatarForProfile(sb, s.host_user_id));
+      }
+    }),
+  );
+
   const displayFor = (userId) => {
     if (!userId) return null;
     const profile = profileMap.get(userId);
@@ -90,6 +104,7 @@ async function fetchBoardSessions(limit = 10) {
   return sessions.map((s) => ({
     ...s,
     hostName: s.host_user_id ? (displayFor(s.host_user_id) ?? "Unknown") : "Unassigned",
+    hostAvatarUrl: s.host_user_id ? (avatarMap.get(s.host_user_id) ?? null) : null,
     coHostNames: (s.co_host_user_ids ?? []).map(displayFor).filter(Boolean),
     helperNames: (s.helper_user_ids ?? []).map(displayFor).filter(Boolean),
   }));
@@ -125,7 +140,16 @@ function buildTimetableV2(sessions, client) {
       lines.push(`${E.people} ${[s.coHostNames.length ? `Co: ${s.coHostNames.join(", ")}` : null, s.helperNames.length ? `Helpers: ${s.helperNames.join(", ")}` : null].filter(Boolean).join(" · ")}`);
     }
     if (s.roblox_game_link) lines.push(`${E.roblox} [Join Server](${s.roblox_game_link})`);
-    container.addTextDisplayComponents((t) => t.setContent(lines.join("\n")));
+    const thumbUrl = s.hostAvatarUrl ?? TIMETABLE_IMAGE_URL;
+    if (thumbUrl) {
+      const section = new SectionBuilder().addTextDisplayComponents((t) =>
+        t.setContent(lines.join("\n")),
+      );
+      section.setThumbnailAccessory(new ThumbnailBuilder().setURL(thumbUrl));
+      container.addSectionComponents(section);
+    } else {
+      container.addTextDisplayComponents((t) => t.setContent(lines.join("\n")));
+    }
   }
   return container;
 }
@@ -195,7 +219,7 @@ function buildTimetableRow() {
       new ButtonBuilder()
         .setLabel("View on Portal")
         .setStyle(ButtonStyle.Link)
-        .setURL(`${portal}/timetable`),
+        .setURL(`${portal}/sessions`),
     );
   }
   return row;
@@ -223,7 +247,9 @@ function buildSessionEmbed(session) {
     `> ${E.people} Co-Hosts: ${session.coHostNames.length ? session.coHostNames.join(", ") : "None"}`,
     `> ${E.member} Helpers: ${session.helperNames.length ? session.helperNames.join(", ") : "None"}`,
   ].filter(Boolean);
-  return boardEmbed({ title: `${st.emoji} ${session.title}`, description: lines.join("\n") });
+  const embed = boardEmbed({ title: `${st.emoji} ${session.title}`, description: lines.join("\n") });
+  if (session.hostAvatarUrl) embed.thumbnail = { url: session.hostAvatarUrl };
+  return embed;
 }
 
 /** Refresh button on its own row (only the last session message has it). */
@@ -402,7 +428,17 @@ async function updateTrainingsBoard(client) {
         changed = true;
       }
     } else {
-      await channel.send(payload).catch((e) => console.error("[Boards] Failed to post session message:", e));
+      // Ping staff when a new session is posted. Edits below never touch
+      // the content, so the ping is not repeated on board refreshes.
+      const ping = config.ping.mention();
+      await channel
+        .send({
+          ...payload,
+          ...(ping
+            ? { content: ping, allowedMentions: { parse: ["users", "roles", "everyone"] } }
+            : {}),
+        })
+        .catch((e) => console.error("[Boards] Failed to post session message:", e));
       changed = true;
     }
   }
@@ -526,10 +562,21 @@ async function updateTimetableBoard(client) {
   const list = messages ? [...messages.values()] : [];
   let board = list.find(isV2) ?? null;
 
-  const sig = JSON.stringify({
-    s: sessions.map((x) => [x.id, x.title, x.scheduled_at, x.status, x.hostName, x.roblox_game_link]),
-  });
-  if (board && board._fwSig === sig) {
+  const sig = JSON.stringify(
+    sessions.map((x) => [
+      x.id,
+      x.title,
+      x.session_type,
+      x.scheduled_at,
+      x.status,
+      x.hostName,
+      x.hostAvatarUrl,
+      x.roblox_game_link,
+      x.coHostNames,
+      x.helperNames,
+    ]),
+  );
+  if (board && timetableSignatures.get(board.id) === sig) {
     return { ok: true, count: sessions.length, changed: false };
   }
   if (board) {
@@ -542,7 +589,7 @@ async function updateTimetableBoard(client) {
       return null;
     });
   }
-  if (board) board._fwSig = sig;
+  if (board) timetableSignatures.set(board.id, sig);
 
   // Remove legacy embed timetable messages (they carry the Refresh button).
   for (const m of list) {
